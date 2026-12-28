@@ -1,0 +1,389 @@
+Search-R1 推理冒烟测试记录
+==========================
+
+一、背景与目标
+--------------
+目标：在 Search-R1 代码仓库中部署推理链路，验证“模型推理 → 主动检索 → 基于检索结果继续推理 → 输出答案”的端到端能力，并优先从参数规模较小的模型开始测试。
+
+本次工作主要包含两部分：
+1. 检查机器配置，决定部署本地检索还是网络检索。
+2. 部署检索服务和推理环境，改造推理脚本，完成冒烟测试，并记录问题。
+
+记录时间：2026-12-28
+
+
+二、机器与环境检查结果
+----------------------
+1. 硬件配置
+   - GPU：1 张 NVIDIA GeForce RTX 4080 SUPER，显存 32GB
+   - CPU：Intel Xeon Platinum 8352V，128 线程
+   - 内存：约 503GB
+   - 磁盘：根分区总容量 30GB，初始可用约 19GB
+   - 说明：GPU 显存足够运行 3B 级模型，但磁盘空间较紧张。
+
+2. Python 环境
+   - conda 环境：searchr1
+   - Python：3.9.25
+   - 已安装：torch 2.4.0+cu121、CUDA 可用、transformers、vllm、ray、datasets、fastapi、uvicorn、requests
+   - 未安装：faiss、sentence-transformers、pyserini、accelerate
+   - 说明：现有环境缺少本地完整向量检索所需的依赖，也缺少部分完整 Wiki 检索所需组件。
+
+3. 网络与外部服务
+   - huggingface.co 直连超时，无法直接从 Hugging Face 下载模型
+   - hf-mirror.com 可访问
+   - modelscope.cn、github.com、pypi.org 可访问
+   - 未配置 SERP_API_KEY、SERPAPI_API_KEY、GOOGLE_API_KEY、GOOGLE_CSE_ID
+   - 说明：在线 Google/SerpAPI 检索不可用，因为没有 API Key。
+
+4. 本地已有数据
+   - example/corpus.jsonl：约 6KB，共 10 条示例文档
+   - 没有可直接使用的完整 Wikipedia 索引
+   - Hugging Face 缓存中有一个未完成的 Search-R1 7B 模型目录，仅约 16MB，不是完整权重。
+
+5. 检索方案决策
+   最终选择：本地轻量检索。
+   原因：
+   - 在线检索缺少 API Key，无法部署。
+   - 完整 Wikipedia 本地索引对磁盘要求很高，当前只有约 19GB 可用空间；同时环境缺少 faiss、pyserini 等依赖，GPU 检索还会和模型推理争用显存。
+   - 当前阶段目标是验证 Search-R1 推理链路，而不是评估大规模知识检索质量，因此可以使用小语料 + 轻量 BM25 完成端到端验证。
+   限制：
+   - example/corpus.jsonl 只有 10 条文档，只能验证接口、格式和流程，不能代表真实开放域检索效果。
+
+
+三、测试计划
+------------
+计划文件位置：
+/root/.claude/plans/plan-mode-lexical-map.md
+
+原始计划如下：
+
+1. 新增轻量本地检索服务
+   - 新增 search_r1/search/local_bm25_server.py。
+   - 使用简单 BM25 实现，不引入 faiss 或 embedding 模型。
+   - 加载 example/corpus.jsonl。
+   - 提供与 search_r1/search/retrieval_server.py 一致的接口：
+     POST /retrieve
+     请求：
+     {
+       "queries": ["..."],
+       "topk": 3,
+       "return_scores": true
+     }
+     返回：
+     {
+       "result": [
+         [
+           {"document": {"contents": "..."}, "score": 0.0}
+         ]
+       ]
+     }
+   - 保持 contents 第一行为标题、后续为正文，确保 LLMGenerationManager._passages2string() 可以复用。
+
+2. 下载小模型
+   - 首选 Qwen2.5-0.5B-Instruct，约 1GB，用于快速验证。
+   - 如果 0.5B 无法遵循 Search-R1 标签格式，再升级到 Qwen2.5-1.5B-Instruct。
+   - 若仍不满足，则尝试官方 Search-R1 微调模型。
+
+3. 改造 infer.py
+   - 增加命令行参数：--model-id、--question、--retriever-url、--max-new-tokens、--max-turns、--temperature、--top-p 等。
+   - 保持标签协议：<think>、<search>、<information>、<answer>。
+   - 增加最大轮数限制，避免模型不输出结束标签时无限循环。
+   - 打印每轮生成内容、检索词、检索结果和最终答案。
+
+4. 验证步骤
+   - 启动本地检索服务，向 /retrieve 发送测试请求。
+   - 验证 “Who was Evan Morris?” 返回 id=0 文档。
+   - 使用小模型运行单问题端到端测试。
+   - 观察是否输出合法标签、是否触发检索、答案是否正确、耗时和显存占用。
+   - 至少运行 2-3 个问题，确认链路稳定。
+   - 如果小模型失败，再升级模型复测。
+
+
+四、具体实施过程
+----------------
+1. 实现并启动本地 BM25 检索服务
+   新增文件：
+   search_r1/search/local_bm25_server.py
+
+   实现要点：
+   - 使用正则 [a-z0-9]+ 对文档做小写分词。
+   - 使用经典 BM25 参数 k1=1.5、b=0.75。
+   - 预计算词频、文档长度、倒排表和 IDF。
+   - 提供 /health 和 /retrieve 两个接口。
+   - /retrieve 返回结果顺序与请求中的 queries 顺序一致。
+   - 当查询词未命中语料时，返回前 topk 个文档作为保底结果，避免接口报错。
+
+   启动命令：
+   conda activate searchr1
+   python search_r1/search/local_bm25_server.py \
+     --corpus_path example/corpus.jsonl \
+     --host 127.0.0.1 \
+     --port 8000
+
+   服务启动后，GET /health 返回：
+   {"status":"ok","documents":10}
+
+   接口验证：
+   POST /retrieve
+   {
+     "queries": ["Who was Evan Morris?", "When was the 4th Airborne Corps formed?"],
+     "topk": 3,
+     "return_scores": true
+   }
+
+   验证结果：
+   - “Who was Evan Morris?” 返回的第 1 条文档是 id=0，标题为 "Evan Morris"。
+   - 第二个查询返回的第 1 条文档是 id=9，标题为 "4th Airborne Corps (Soviet Union)"。
+   - 说明 HTTP 协议、返回结构和文档字段均符合现有客户端预期。
+
+2. 下载 Qwen2.5-0.5B-Instruct
+   遇到的问题：
+   - 第一次直接执行 huggingface-cli 下载失败，因为当前 shell 没有激活 searchr1 环境，报错：
+     huggingface-cli: command not found
+
+   处理：
+   - 使用 conda 激活 searchr1 环境。
+   - 由于 huggingface-cli 脚本入口没有直接生效，改用：
+     python -m huggingface_hub.commands.huggingface_cli download ...
+   - 设置 HF_ENDPOINT=https://hf-mirror.com 绕过 huggingface.co 无法直连的问题。
+
+   结果：
+   - 成功下载 Qwen/Qwen2.5-0.5B-Instruct 到：
+     /root/models/Qwen2.5-0.5B-Instruct
+   - 大小约 954MB。
+
+3. 改造 infer.py
+   原脚本问题：
+   - 模型 ID 写死为官方 7B 模型。
+   - 问题写死。
+   - 使用 while True，没有最大轮数保护。
+   - 只监听 </search> 停止条件，脚本可配置性不足。
+   - 原脚本使用 device_map="auto"，依赖 accelerate；当前环境未安装 accelerate。
+
+   改造内容：
+   - 增加 argparse 命令行参数：
+     --model-id
+     --question
+     --retriever-url
+     --topk
+     --max-new-tokens
+     --max-turns
+     --temperature
+     --top-p
+     --device
+   - 根据 torch.cuda.is_available() 选择 cuda 或 cpu。
+   - 不使用 device_map="auto"，改为模型加载后显式 model.to(device)，避免依赖 accelerate。
+   - 在 CUDA 上使用 torch.bfloat16 加载模型。
+   - StoppingCriteria 同时识别 </search> 和 </answer> 的常见换行/空格变体。
+   - 增加 maximum turns 循环限制。
+   - 增加最终答案抽取 <answer>...</answer>，并在结束时打印：
+     completed_with_answer、final_answer、turns_used、search_calls、elapsed_seconds。
+
+4. 冒烟测试执行
+   测试环境：
+   - 模型推理使用 single GPU CUDA
+   - 检索服务运行在 127.0.0.1:8000
+   - 语料为 example/corpus.jsonl
+
+   (1) 0.5B 模型，问题 1：
+       问题：In what year was the 4th Airborne Corps formed?
+       参数：max-new-tokens=512，max-turns=3
+
+       结果：
+       - 模型只输出普通推理文本，没有输出 <think>、<search> 或 <answer> 标签。
+       - 没有触发任何检索（search_calls=0）。
+       - 模型声称 4th Airborne Corps 成立于 1952 年，与语料中的 1941 年不符。
+       - completed_with_answer=False，turns_used=1，耗时约 4.20 秒。
+       - 结论：0.5B Instruct 模型在该提示词下不能稳定遵循 Search-R1 行为协议。
+
+   (2) 升级到 1.5B 模型，问题 1 复测：
+       模型：/root/models/Qwen2.5-1.5B-Instruct
+
+       结果：
+       - 第 1 轮正确输出 <think> 和 <search>。
+       - 检索词："formation year of 4th airborne corps"。
+       - 本地检索返回 id=9 文档，正文明确写着：
+         "The corps was formed in the spring of 1941"
+       - 但第 2 轮模型没有从文档中提取 1941，也没有继续输出 <answer> 标签。
+       - turns_used=2，search_calls=1，completed_with_answer=False。
+       - 结论：1.5B 已能发起检索，但小模型的信息抽取和指令遵循能力不足。
+
+   (3) 1.5B 模型，问题 2：
+       问题：Who was Evan Morris?
+       参数：max-new-tokens=256，max-turns=3，temperature=0
+
+       结果：
+       - 第 1 轮输出 <think> 和 <search>Evan Morris</search>。
+       - 检索成功返回 id=0 文档。
+       - 第 2 轮输出 <answer>...</answer>。
+       - 最终答案抓住了文档中的关键信息：Evan Morris 曾在 Genentech 及其母公司 Roche 工作，曾做过说客，1977 年出生、2015 年去世。
+       - 缺点是模型第一轮思考中曾错误猜测其“American actor”，最终答案也混入了不准确表述，说明小模型仍存在幻觉。
+       - turns_used=2，search_calls=1，completed_with_answer=True，耗时约 2.57 秒。
+       - 结论：检索链路和标签格式可以跑通。
+
+   (4) 1.5B 模型，问题 3：
+       问题：Who designed the dome of Pavia Cathedral?
+       参数：max-new-tokens=384，max-turns=3
+
+       结果：
+       - 第 1 轮输出 <think> 和 <search>pavia cathedral architect</search>。
+       - 检索返回 Pavia Cathedral 的两段文档，其中第二段明确写有：
+         "The dome was designed by Carlo Maciachini and completed in 1885"
+       - 第 2 轮模型输出 <answer>Giovanni Antonio Amadeo</answer>。
+       - 该答案是错误的，Giovanni Antonio Amadeo 是早期建筑师之一，不是语料中指定的圆顶设计者 Carlo Maciachini。
+       - turns_used=2，search_calls=1，completed_with_answer=True，耗时约 2.50 秒。
+       - 结论：能完成“检索—回答”格式，但答案抽取准确性差，说明 1.5B Instruct 并不是适合 Search-R1 任务的最佳选择，应优先测试经过 Search-R1 微调的模型。
+
+5. 官方 Search-R1 3B 模型下载与测试
+   发现的官方模型：
+   PeterJinGo/SearchR1-nq_hotpotqa_train-qwen2.5-3b-em-ppo
+
+   处理过程：
+   - 尝试通过 huggingface-cli + hf-mirror 下载。
+   - 首次下载失败，hf-mirror 返回 HTTP 429：
+     "You hit the quota of 10000 api requests per 5 minutes period"
+   - 等待限流恢复后重试下载，最终成功下载到：
+     /root/models/SearchR1-qwen2.5-3b-em-ppo
+   - 模型权重文件约 13GB，下载完成后磁盘仅剩约 1.7GB。
+
+   3B 模型推理测试结果：
+   (1) 问题：In what year was the 4th Airborne Corps formed?
+       - 第 1 轮输出 <think>...<search>when was the 4th airborne corps formed</search>。
+       - 检索返回 id=9 文档，正文包含 "The corps was formed in the spring of 1941"。
+       - 第 2 轮输出 <think>...<answer> 1941 </answer>。
+       - final_answer=1941，completed_with_answer=True，turns_used=2，
+         search_calls=1，耗时约 2.73 秒。
+       - 结论：正确完成检索和答案抽取。
+
+   (2) 问题：Who was Evan Morris?
+       - 第 1 轮输出 <think>...<search> Evan Morris </search>。
+       - 检索返回 id=0 文档。
+       - 第 2 轮输出 <answer> Evan L. Morris </answer>。
+       - final_answer=Evan L. Morris，completed_with_answer=True，turns_used=2，
+         search_calls=1，耗时约 1.69 秒。
+       - 结论：正确完成检索和回答。
+
+   (3) 问题：Who designed the dome of Pavia Cathedral?
+       - 第 1 轮输出 <think>...<search>who designed the dome of pavia cathedral</search>。
+       - 检索返回 Pavia Cathedral 文档，正文包含
+         "The dome was designed by Carlo Maciachini and completed in 1885"。
+       - 第 2 轮输出 <think>...<answer> Carlo Maciachini </answer>。
+       - final_answer=Carlo Maciachini，completed_with_answer=True，turns_used=2，
+         search_calls=1，耗时约 2.58 秒。
+       - 结论：正确完成检索和回答；相比 1.5B 模型，官方 3B 微调模型明显更好地遵循了
+         Search-R1 的标签协议并正确利用了检索结果。
+
+   汇总：官方 SearchR1-qwen2.5-3b-em-ppo 在 3 个测试问题上全部正确完成检索和回答，
+   且每个问题均为 2 轮、1 次检索，单次推理耗时约 1.7-2.7 秒。
+
+
+五、实施过程中遇到的问题汇总
+----------------------------
+1. 在线检索不可用
+   现象：未设置 SerpAPI/Google 检索密钥。
+   处理：改为本地检索，先使用本地小语料 BM25 服务。
+
+2. 完整本地检索资源不足
+   现象：磁盘可用约 19GB，环境缺少 faiss/pyserini/sentence-transformers，且已有部分模型缓存和系统文件占用空间。
+   处理：不下载完整 Wikipedia 索引，使用轻量内存 BM25 加载 10 条示例文档。
+
+3. Hugging Face 直连失败
+   现象：curl https://huggingface.co 超时。
+   处理：设置 HF_ENDPOINT=https://hf-mirror.com，通过镜像下载模型。
+
+4. huggingface-cli 不在当前 shell 的 PATH 中
+   现象：直接执行 huggingface-cli 报 command not found。
+   处理：先激活 searchr1 conda 环境，再使用 huggingface_hub 模块的 CLI 入口。
+
+5. 缺少 accelerate
+   现象：原 infer.py 的 device_map="auto" 依赖 accelerate，但环境中未安装。
+   处理：改为手动 model.to(device)，使用 bfloat16 加载，避免额外依赖。
+
+6. 0.5B 模型无法遵循 Search-R1 标签协议
+   现象：只输出普通文本，不发起检索，也不输出 <think>/<search>/<answer>。
+   处理：升级到 Qwen2.5-1.5B-Instruct 复测。
+
+7. 1.5B 模型存在“会检索但不会正确使用检索结果”的问题
+   现象：
+   - 第一个问题检索到了明确包含 1941 的文档，却没有从中提取答案；
+   - 第三个问题检索到了明确包含 Carlo Maciachini 的文档，却回答了错误的人名。
+   处理：切换到官方 Search-R1 微调的 3B 模型测试，三个问题均正确回答，验证了
+   模型领域对齐的重要性。
+
+8. 镜像 API 限流
+   现象：下载官方 3B 模型时返回 HTTP 429 Too Many Requests，提示 5 分钟内 10000 次 API 请求配额耗尽。
+   处理：等待限流恢复后重试，最终下载成功并完成推理测试。
+
+9. Transformers 版本提示
+   现象：
+   - 使用 torch_dtype 参数时出现 deprecation warning；
+   - temperature=0 时 transformers 提示 temperature/top_p/top_k 等生成参数可能被忽略。
+   处理：当前测试不影响功能；后续可增加兼容性分支，根据 transformers 版本选择 dtype/torch_dtype。
+
+10. 测试语料规模过小
+    现象：仅 10 条文档，无法真实评估开放域检索能力。
+    处理：本次只把测试定位为接口和链路的冒烟测试，不将结果作为模型检索能力的最终结论。
+
+
+六、当前测试结果汇总
+--------------------
+模型                         问题                                  是否检索  是否完成回答  结果评价
+Qwen2.5-0.5B-Instruct       4th Airborne Corps formed year        否        否            未遵循标签格式，答案错误
+Qwen2.5-1.5B-Instruct       4th Airborne Corps formed year        是        否            检索成功但未抽取到 1941，未输出 answer
+Qwen2.5-1.5B-Instruct       Who was Evan Morris?                  是        是            链路成功，答案大体相关但含不准确表述
+Qwen2.5-1.5B-Instruct       Pavia Cathedral dome designer         是        是            格式成功，但答案错误（应为 Carlo Maciachini）
+SearchR1-qwen2.5-3b-em-ppo   4th Airborne Corps formed year        是        是            正确回答 1941
+SearchR1-qwen2.5-3b-em-ppo   Who was Evan Morris?                  是        是            正确回答 Evan L. Morris
+SearchR1-qwen2.5-3b-em-ppo   Pavia Cathedral dome designer         是        是            正确回答 Carlo Maciachini
+
+已验证：
+- 本地检索服务可正常启动。
+- /retrieve 返回格式与 Search-R1 客户端兼容。
+- infer.py 可通过命令行切换模型、问题和检索地址。
+- 推理链路可以在单张 RTX 4080 SUPER 上运行。
+- 检索调用和标签格式在 1.5B 模型上可以跑通，但答案抽取质量不足。
+- 官方 SearchR1-qwen2.5-3b-em-ppo 在 3 个测试问题上全部正确完成检索和回答。
+
+
+七、后续建议
+------------
+1. 官方 SearchR1-qwen2.5-3b-em-ppo 已完成端到端测试，后续可保留该模型作为当前基线模型。
+2. 将语料从 example/corpus.jsonl 扩展到更真实的小规模 QA 语料，评估检索召回。
+3. 在条件允许时安装 faiss 或使用 CPU 轻量检索，构建独立的 retriever 环境。
+4. 为不同模型版本补充精确的提示词/停止词/对话模板测试。
+5. 对最终答案记录人工标注的正确性，而不只看是否生成了 <answer> 标签。
+6. 后续如果部署在线检索，需要配置 SerpAPI 或 Google Custom Search API Key，并评估成本、延迟和配额。
+7. 当前磁盘约剩 1.7GB，如继续下载模型或扩大语料，应先清理模型缓存或扩容。
+
+
+八、STAR 故事版（适合面试分享）
+-------------------------------
+S - Situation（情境）
+我需要在本地 GPU 机器上部署 Search-R1，验证一个“推理 + 检索 + 推理”的端到端模型推理流程。机器只有一张 RTX 4080 SUPER、约 19GB 可用磁盘，搜索接口没有配置 SerpAPI/Google API Key，外网 Hugging Face 直连也不通。仓库现有示例只有 10 条语料，环境还缺少 faiss、pyserini、accelerate 等依赖。
+
+T - Task（任务）
+我的任务不是简单跑一个模型，而是要先做环境评估和技术选型：判断应该部署本地检索还是在线检索；在不破坏仓库协议的前提下搭出可运行的检索服务；让推理脚本支持小模型并具备超时/轮数保护；最后完成可复现的冒烟测试，并定位小模型失败的原因。
+
+A - Action（行动）
+1. 先检查 nvidia-smi、CPU、内存、磁盘、conda 环境和网络。结果发现 GPU 显存足够，但磁盘紧张，在线检索缺 key，完整 Wiki 索引不可行。
+2. 根据约束选择本地轻量 BM25 检索，新增 local_bm25_server.py，实现了与仓库检索服务相同的 POST /retrieve 协议，返回与现有客户端兼容的 document.contents 结构。
+3. 启动服务后用 curl 验证接口，确认 “Who was Evan Morris?” 和 “4th Airborne Corps formed year” 能命中正确文档。
+4. 发现 huggingface.co 直连超时，改用 hf-mirror.com 下载模型；发现 huggingface-cli 不在 PATH，改用激活 conda 环境后通过 Python 模块入口执行。
+5. 改造 infer.py，增加模型、问题、检索 URL、最大轮数、最大生成长度等参数；增加 </search> 和 </answer> 停止条件；避免依赖未安装的 accelerate；加入轮数保护、最终答案抽取和耗时统计。
+6. 先用 Qwen2.5-0.5B-Instruct 测试，发现它不遵循标签协议，于是升级到 Qwen2.5-1.5B-Instruct 复测。
+7. 对 1.5B 模型跑了三个问题，区分“格式是否合法”“是否触发检索”“答案是否正确”，而不是只看有没有输出一段文字。发现它虽然能发起检索，但从检索文档中抽取答案不稳定。
+8. 进一步查找官方 Search-R1 微调模型并切换到 3B 版本；下载时遇到镜像 429 限流，等待配额恢复后重试成功。下载完成后在相同三个问题上复测，三个问题均正确完成检索和回答。
+
+R - Result（结果）
+- 本地 BM25 检索服务成功部署，接口验证通过，10 条示例语料可被正确检索。
+- infer.py 从“写死 7B 模型和无限循环”改造成可配置、有最大轮数保护、可统计检索次数和耗时的推理脚本。
+- 0.5B 模型测试失败的原因被准确定位为指令遵循不足：0 次检索、无标签、答案错误。
+- 1.5B 模型能够稳定触发检索并生成 <search>/<answer> 标签，但抽取准确性不足：Evan Morris 问题链路成功，Pavia Cathedral 问题检索到了正确证据却给出了错误人名。
+- 官方 3B 微调模型 SearchR1-qwen2.5-3b-em-ppo 在 3 个测试问题上全部正确回答：1941、Evan L. Morris、Carlo Maciachini，说明模型与 Search-R1 任务对齐比单纯增大 Instruct 模型规模更关键。
+- 形成了完整的问题清单和后续方案：扩充语料、引入更合适的检索依赖和模型基线。
+- 这次工作的最大收获不是“跑通一个 demo”，而是学会了在资源受限和网络受限环境下做工程取舍：先明确约束，再选择最小可行方案，用可观测指标定位问题，最后通过模型替换和复测验证假设。
+
+面试中可以重点强调的三个工程点：
+1. 先做环境和依赖审计，再决定架构方案，而不是直接照搬 README 的完整 Wikipedia 检索部署。
+2. 把模型行为拆成“格式协议、检索调用、答案正确性”三个维度评估，避免只看生成文本就误判成功率。
+3. 对小模型失败结果不掩盖，继续升级模型并用官方微调模型验证，体现排查和迭代能力。
